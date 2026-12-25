@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Contextual follow-ups",
+    "description": "Picks up to three useful follow-up questions from the latest completed turn and shows them below the answer. Send one with a click or ask all at once. Uses the session's model and caches one selection per answer.",
+    "detail": "docs/DETAIL.md"
+  }
+}

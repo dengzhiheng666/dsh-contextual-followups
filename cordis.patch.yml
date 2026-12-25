@@ -1,0 +1,10 @@
+- insert:
+    - id: contextual-followups
+      name: 'dsh-contextual-followups'
+      config:
+        enabled: true
+        maxSuggestions: 3
+        maxOutputTokens: 1024
+        timeoutMs: 25000
+        previousTurns: 2
+        maxContextChars: 12000
