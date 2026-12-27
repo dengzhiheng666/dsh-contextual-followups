@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Contextual follow-ups",
-    "description": "Picks up to three useful follow-up questions from the latest completed turn and shows them below the answer. Send one with a click or ask all at once. Uses the session's model and caches one selection per answer.",
+    "description": "Adds grouped contextual follow-ups below each completed answer: learning questions and best next steps, with the recommended option first and optional auto-run for up to three steps.",
     "detail": "docs/DETAIL.md"
   }
 }

@@ -4,6 +4,43 @@ All notable changes to dsh-contextual-followups are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 uses [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-27
+
+### Added
+
+- Split the turn-tail card into **Learn & clarify** and **Best next steps**,
+  each requesting up to `maxSuggestions` entries (three by default): questions
+  that reduce genuine knowledge uncertainty, and optimization actions ordered
+  best-first.
+- Mark the single best next step as **Recommended** and place it at the front.
+- Add an off-by-default **Auto best step ×3** switch. When enabled, the card
+  sends only the recommended next step, continues with each new answer's
+  recommendation, shows the remaining automatic sends, and stops after three
+  successful sends per activation. Switching off, a manual card choice, Ask
+  all or hiding the card stops future automatic sends.
+- Add Host `setAutoRun` and `autoAdvance` Remote methods with a per-session
+  in-memory budget. Auto-run advances only while a ready card is active for the
+  latest completed turn.
+- Add Host tests for the grouped cache, three-send budget, budget reset,
+  manual override, stale turns, no-next-step state and refused prompts.
+- Add fresh English and Chinese card captures and redesigned README heroes for
+  the grouped card and active auto-run state.
+
+### Changed
+
+- The auxiliary model now returns strict JSON with `learn`, `nextSteps` and
+  `recommended`. The parser deduplicates across both groups, limits each group
+  separately, resolves integer or string recommendations, moves the chosen
+  step to the front, and rejects the legacy single-list shape.
+- `maxSuggestions` now limits each group rather than the total. **Ask all**
+  sends learning questions first, then best next steps, as one numbered
+  message.
+- Manual card sends stop automation without consuming the automatic budget.
+- Updated README, Chinese README, deep-dive notes, storefront copy and
+  screenshots. Removed the outdated single-list demo video, flow diagrams and
+  superseded captures.
+- Test suite is now 17 tests across grouped core behaviour and Host auto-run.
+
 ## [1.1.0] - 2026-12-27
 
 ### Changed

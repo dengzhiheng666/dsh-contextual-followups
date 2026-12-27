@@ -1,8 +1,8 @@
 {
   "name": "dsh-contextual-followups",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "type": "module",
-  "description": "Adds context-aware follow-up suggestions to DSH: pick up to three questions from the latest completed turn and send one or all with a click.",
+  "description": "Adds grouped context-aware follow-ups to DSH: learning questions and best next steps, with a recommended first action and optional auto-run for up to three next steps.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -23,7 +23,7 @@
     "dsh": "^0.4.0-rc.1"
   },
   "scripts": {
-    "test": "node --test test/core.test.mjs"
+    "test": "node --test test/core.test.mjs test/host.test.mjs"
   },
   "exports": {
     ".": "./index.js",

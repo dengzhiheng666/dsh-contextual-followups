@@ -8,11 +8,13 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { extractLatestContext, buildPrompt, parseQuestions, buildAskText } from './core.js'
+import { extractLatestContext, buildPrompt, parseSuggestions, buildAskText, SUGGESTION_GROUPS } from './core.js'
 
 const REMOTE_METHOD_DESCRIPTOR = '@deepseek-ai/dsh-typert-protocol/remote-methods'
 const NAMESPACE = 'followupSuggestions'
 const CACHE_LIMIT = 32
+const AUTO_RUN_LIMIT = 3
+const AUTO_RUN_SESSION_LIMIT = 64
 
 /** Required Host services; all three ship with DSH's Web and Desktop profiles. */
 export const inject = ['sessions', 'llm', 'sessionController']
@@ -82,15 +84,49 @@ class FollowupSuggestionsService {
       maxContextChars: integerSetting(config.maxContextChars, 12000, 2000, 30000),
     }
     this.entries = new Map()
+    this.autoRuns = new Map()
     this.disposalController = new AbortController()
     ctx.effect(() => () => {
       this.disposalController.abort(codedError('FOLLOWUP_CANCELLED', 'follow-up plugin disposed'))
       this.entries.clear()
+      this.autoRuns.clear()
     }, 'contextual-followups: cancel pending generation')
   }
 
   key(sessionId, throughSeq) {
     return `${sessionId}\u0000${throughSeq}`
+  }
+
+  autoRunState(sessionId) {
+    const state = this.autoRuns.get(sessionId)
+    const remaining = Number.isInteger(state?.remaining)
+      ? Math.max(0, Math.min(AUTO_RUN_LIMIT, state.remaining))
+      : AUTO_RUN_LIMIT
+    return { enabled: state?.enabled === true, remaining, limit: AUTO_RUN_LIMIT }
+  }
+
+  stopAutoRun(sessionId) {
+    const state = this.autoRuns.get(sessionId)
+    if (state !== undefined) state.enabled = false
+  }
+
+  pruneAutoRuns(keepSessionId) {
+    if (this.autoRuns.size <= AUTO_RUN_SESSION_LIMIT) return
+    for (const sessionId of [...this.autoRuns.keys()]) {
+      if (this.autoRuns.size <= AUTO_RUN_SESSION_LIMIT) break
+      if (sessionId !== keepSessionId) this.autoRuns.delete(sessionId)
+    }
+  }
+
+  async sendPrompt(sessionId, text) {
+    // The Session controller owns admission, persistence, and agent wakeup.
+    // A fresh signal keeps this host-side call equivalent to the owner's UI.
+    await this.ctx.sessionController.prompt({
+      requestId: randomUUID(),
+      sessionId,
+      mode: 'queue',
+      content: [{ type: 'text', text }],
+    }, new AbortController().signal)
   }
 
   warn(message) {
@@ -123,19 +159,23 @@ class FollowupSuggestionsService {
     return undefined
   }
 
-  responseOf(entry, throughSeq) {
-    if (entry.dismissed) return { status: 'dismissed', throughSeq }
-    if (entry.answered) return { status: 'answered', throughSeq }
+  responseOf(sessionId, entry, throughSeq) {
+    const autoRun = this.autoRunState(sessionId)
+    if (entry.dismissed) return { status: 'dismissed', throughSeq, autoRun }
+    if (entry.answered) return { status: 'answered', throughSeq, autoRun }
     if (entry.status === 'ready') {
       return {
         status: 'ok',
         throughSeq,
-        questions: [...entry.questions],
+        learn: [...entry.suggestions.learn],
+        nextSteps: [...entry.suggestions.nextSteps],
+        recommended: entry.suggestions.recommended,
         generatedAt: entry.generatedAt,
+        autoRun,
       }
     }
-    if (entry.status === 'error') return { status: 'error', reason: entry.failureReason ?? 'generation-failed' }
-    return { status: 'loading' }
+    if (entry.status === 'error') return { status: 'error', reason: entry.failureReason ?? 'generation-failed', autoRun }
+    return { status: 'loading', autoRun }
   }
 
   /**
@@ -148,18 +188,18 @@ class FollowupSuggestionsService {
     if (!isSessionId(sessionId) || !isSeq(throughSeq) || typeof forceFlag !== 'boolean') {
       return { status: 'error', reason: 'invalid-request' }
     }
-    if (!this.settings.enabled) return { status: 'unavailable', reason: 'disabled' }
+    if (!this.settings.enabled) return { status: 'unavailable', reason: 'disabled', autoRun: this.autoRunState(sessionId) }
     const session = this.ctx.sessions.get(sessionId)
-    if (session === undefined) return { status: 'unavailable', reason: 'not-live' }
+    if (session === undefined) return { status: 'unavailable', reason: 'not-live', autoRun: this.autoRunState(sessionId) }
     if (session.header?.origin === 'subagent' || (session.header?.delegationDepth ?? 0) > 0) {
-      return { status: 'unavailable', reason: 'unsupported-session' }
+      return { status: 'unavailable', reason: 'unsupported-session', autoRun: this.autoRunState(sessionId) }
     }
     const extracted = extractLatestContext(session.snapshotEvents(), {
       previousTurns: this.settings.previousTurns,
       cwd: session.header?.cwd,
     })
-    if (extracted.status !== 'ready') return { status: 'unavailable', reason: extracted.reason }
-    if (extracted.throughSeq !== throughSeq) return { status: 'unavailable', reason: 'stale' }
+    if (extracted.status !== 'ready') return { status: 'unavailable', reason: extracted.reason, autoRun: this.autoRunState(sessionId) }
+    if (extracted.throughSeq !== throughSeq) return { status: 'unavailable', reason: 'stale', autoRun: this.autoRunState(sessionId) }
 
     const key = this.key(sessionId, throughSeq)
     let existing = this.entries.get(key)
@@ -169,21 +209,24 @@ class FollowupSuggestionsService {
       } catch {
         // Its entry carries the classified failure for every waiter.
       }
-      return this.responseOf(existing, throughSeq)
+      return this.responseOf(sessionId, existing, throughSeq)
     }
-    if (existing !== undefined && !forceFlag) return this.responseOf(existing, throughSeq)
+    if (existing !== undefined && !forceFlag) return this.responseOf(sessionId, existing, throughSeq)
 
     const route = extracted.provider !== undefined && extracted.model !== undefined
       ? { provider: extracted.provider, model: extracted.model }
       : this.defaultRoute()
-    if (route === undefined) return { status: 'unavailable', reason: 'no-model' }
+    if (route === undefined) return { status: 'unavailable', reason: 'no-model', autoRun: this.autoRunState(sessionId) }
 
     const previous = existing?.status === 'ready' ? existing : undefined
     const avoid = []
     const seenKeys = new Set()
+    const previousQuestions = previous === undefined
+      ? []
+      : [...previous.suggestions.learn, ...previous.suggestions.nextSteps]
     for (const question of previous === undefined
       ? []
-      : [...(previous.seenQuestions ?? []), ...previous.questions]) {
+      : [...(previous.seenQuestions ?? []), ...previousQuestions]) {
       const normalized = question.trim().toLocaleLowerCase()
       if (normalized.length === 0 || seenKeys.has(normalized)) continue
       seenKeys.add(normalized)
@@ -192,7 +235,7 @@ class FollowupSuggestionsService {
     const recentAvoid = avoid.slice(-18)
     const entry = {
       status: 'generating',
-      questions: [],
+      suggestions: { learn: [], nextSteps: [], recommended: '' },
       seenQuestions: recentAvoid,
       dismissed: false,
       answered: false,
@@ -203,8 +246,8 @@ class FollowupSuggestionsService {
     this.entries.set(key, entry)
     this.prune()
     entry.promise = this.generate(extracted, route, recentAvoid).then(
-      (questions) => {
-        entry.questions = questions
+      (suggestions) => {
+        entry.suggestions = suggestions
         entry.status = 'ready'
         entry.generatedAt = Date.now()
         return entry
@@ -224,9 +267,9 @@ class FollowupSuggestionsService {
     )
     try {
       await entry.promise
-      return this.responseOf(entry, throughSeq)
+      return this.responseOf(sessionId, entry, throughSeq)
     } catch {
-      return { status: 'error', reason: entry.failureReason ?? 'generation-failed' }
+      return { status: 'error', reason: entry.failureReason ?? 'generation-failed', autoRun: this.autoRunState(sessionId) }
     }
   }
 
@@ -271,14 +314,15 @@ class FollowupSuggestionsService {
       if (finish?.kind === 'error' || finish?.kind === 'aborted') {
         throw codedError('FOLLOWUP_PROVIDER', finish.failure?.message ?? `follow-up generation ended with ${finish.kind}`)
       }
-      const questions = parseQuestions(text.text(), this.settings.maxSuggestions)
-      if (questions.length === 0) {
+      const suggestions = parseSuggestions(text.text(), this.settings.maxSuggestions)
+      const suggestionCount = suggestions.learn.length + suggestions.nextSteps.length
+      if (suggestionCount === 0) {
         if (finish?.kind === 'max-tokens') {
           throw codedError('FOLLOWUP_TRUNCATED', 'follow-up generation reached the output-token limit before returning valid JSON')
         }
-        throw codedError('FOLLOWUP_BAD_OUTPUT', `follow-up generation returned no usable questions (finish: ${finish?.kind ?? 'unknown'})`)
+        throw codedError('FOLLOWUP_BAD_OUTPUT', `follow-up generation returned no usable suggestions (finish: ${finish?.kind ?? 'unknown'})`)
       }
-      return questions
+      return suggestions
     } catch (error) {
       if (timedOut) throw codedError('FOLLOWUP_TIMEOUT', 'follow-up generation timed out')
       if (this.disposalController.signal.aborted) throw codedError('FOLLOWUP_CANCELLED', 'follow-up generation was cancelled')
@@ -290,44 +334,127 @@ class FollowupSuggestionsService {
 
   /**
    * Admit one cached suggestion, or every suggestion in order, as an ordinary
-   * user turn. `index` is ignored in all mode. A stale seq is always refused.
+   * user turn. `index` is ignored in all mode. A manual send stops auto-run.
    */
-  async ask(sessionId, throughSeq, index, mode) {
-    if (!isSessionId(sessionId) || !isSeq(throughSeq) || !Number.isInteger(index)
-      || (mode !== 'one' && mode !== 'all')) {
+  async ask(sessionId, throughSeq, group, index, mode) {
+    if (!isSessionId(sessionId) || !isSeq(throughSeq) || (mode !== 'one' && mode !== 'all')
+      || (mode === 'one' && (!SUGGESTION_GROUPS.includes(group) || !Number.isInteger(index)))) {
       return { status: 'error', reason: 'invalid-request' }
     }
-    if (!this.settings.enabled) return { status: 'stale' }
+    if (!this.settings.enabled) return { status: 'stale', autoRun: this.autoRunState(sessionId) }
     const session = this.ctx.sessions.get(sessionId)
-    if (session === undefined) return { status: 'stale' }
+    if (session === undefined) return { status: 'stale', autoRun: this.autoRunState(sessionId) }
     const extracted = extractLatestContext(session.snapshotEvents(), { previousTurns: 0, cwd: session.header?.cwd })
-    if (extracted.status !== 'ready' || extracted.throughSeq !== throughSeq) return { status: 'stale' }
+    if (extracted.status !== 'ready' || extracted.throughSeq !== throughSeq) {
+      return { status: 'stale', autoRun: this.autoRunState(sessionId) }
+    }
     const entry = this.entries.get(this.key(sessionId, throughSeq))
-    if (entry === undefined || entry.status !== 'ready' || entry.questions.length === 0) return { status: 'stale' }
-    if (entry.dismissed) return { status: 'stale' }
-    if (entry.answered) return { status: 'answered' }
-    if (entry.sending) return { status: 'pending' }
+    const count = entry?.suggestions === undefined
+      ? 0
+      : entry.suggestions.learn.length + entry.suggestions.nextSteps.length
+    if (entry === undefined || entry.status !== 'ready' || count === 0) {
+      return { status: 'stale', autoRun: this.autoRunState(sessionId) }
+    }
+    if (entry.dismissed) return { status: 'stale', autoRun: this.autoRunState(sessionId) }
+    if (entry.answered) return { status: 'answered', autoRun: this.autoRunState(sessionId) }
+    if (entry.sending) return { status: 'pending', autoRun: this.autoRunState(sessionId) }
     let text
     try {
-      text = buildAskText(entry.questions, index, mode)
+      text = buildAskText(entry.suggestions, group, index, mode)
     } catch {
+      return { status: 'error', reason: 'invalid-request', autoRun: this.autoRunState(sessionId) }
+    }
+    // A manual choice takes over from automation for this session.
+    this.stopAutoRun(sessionId)
+    entry.sending = true
+    try {
+      await this.sendPrompt(sessionId, text)
+      entry.answered = true
+      return { status: 'accepted', autoRun: this.autoRunState(sessionId) }
+    } catch (error) {
+      this.warn(`could not send suggestion: ${String(error?.message ?? error).slice(0, 300)}`)
+      return { status: 'error', reason: 'send-failed', autoRun: this.autoRunState(sessionId) }
+    } finally {
+      entry.sending = false
+    }
+  }
+
+  /**
+   * Turn automatic best-next-step mode on or off. Enabling resets the budget
+   * to three automatic sends; disabling stops further auto-run immediately.
+   */
+  setAutoRun(sessionId, enabled) {
+    if (!isSessionId(sessionId) || typeof enabled !== 'boolean') {
       return { status: 'error', reason: 'invalid-request' }
+    }
+    if (!this.settings.enabled) {
+      return { status: 'unavailable', reason: 'disabled', autoRun: this.autoRunState(sessionId) }
+    }
+    if (enabled) {
+      this.autoRuns.set(sessionId, { enabled: true, remaining: AUTO_RUN_LIMIT })
+    } else {
+      const state = this.autoRuns.get(sessionId)
+      if (state === undefined) this.autoRuns.set(sessionId, { enabled: false, remaining: AUTO_RUN_LIMIT })
+      else state.enabled = false
+    }
+    this.pruneAutoRuns(sessionId)
+    return { status: 'ok', autoRun: this.autoRunState(sessionId) }
+  }
+
+  /**
+   * Send the recommended best next step (the first item of nextSteps) for the
+   * current answer. The card calls this after the auto-run switch is enabled;
+   * each successful call consumes one of the three automatic steps.
+   */
+  async autoAdvance(sessionId, throughSeq) {
+    if (!isSessionId(sessionId) || !isSeq(throughSeq)) {
+      return { status: 'error', reason: 'invalid-request' }
+    }
+    const live = this.autoRuns.get(sessionId)
+    if (live === undefined || live.enabled !== true || live.remaining <= 0) {
+      return { status: 'inactive', autoRun: this.autoRunState(sessionId) }
+    }
+    if (!this.settings.enabled) {
+      this.stopAutoRun(sessionId)
+      return { status: 'inactive', autoRun: this.autoRunState(sessionId) }
+    }
+    const session = this.ctx.sessions.get(sessionId)
+    if (session === undefined) {
+      this.stopAutoRun(sessionId)
+      return { status: 'stale', autoRun: this.autoRunState(sessionId) }
+    }
+    const extracted = extractLatestContext(session.snapshotEvents(), { previousTurns: 0, cwd: session.header?.cwd })
+    if (extracted.status !== 'ready' || extracted.throughSeq !== throughSeq) {
+      return { status: 'stale', autoRun: this.autoRunState(sessionId) }
+    }
+    const entry = this.entries.get(this.key(sessionId, throughSeq))
+    if (entry === undefined || entry.status !== 'ready' || entry.dismissed) {
+      return { status: 'stale', autoRun: this.autoRunState(sessionId) }
+    }
+    if (entry.answered) return { status: 'answered', autoRun: this.autoRunState(sessionId) }
+    if (entry.sending) return { status: 'pending', autoRun: this.autoRunState(sessionId) }
+    if (!Array.isArray(entry.suggestions.nextSteps) || entry.suggestions.nextSteps.length === 0) {
+      this.stopAutoRun(sessionId)
+      return { status: 'error', reason: 'no-next-step', autoRun: this.autoRunState(sessionId) }
+    }
+    let text
+    try {
+      text = buildAskText(entry.suggestions, 'nextSteps', 0, 'one')
+    } catch {
+      this.stopAutoRun(sessionId)
+      return { status: 'error', reason: 'invalid-request', autoRun: this.autoRunState(sessionId) }
     }
     entry.sending = true
     try {
-      // The Session controller owns admission, persistence, and agent wakeup.
-      // A fresh signal keeps this host-side call equivalent to the owner's UI.
-      await this.ctx.sessionController.prompt({
-        requestId: randomUUID(),
-        sessionId,
-        mode: 'queue',
-        content: [{ type: 'text', text }],
-      }, new AbortController().signal)
+      await this.sendPrompt(sessionId, text)
       entry.answered = true
-      return { status: 'accepted' }
+      live.remaining = Math.max(0, live.remaining - 1)
+      if (live.remaining === 0) live.enabled = false
+      return { status: 'accepted', autoRun: this.autoRunState(sessionId) }
     } catch (error) {
-      this.warn(`could not send suggestion: ${String(error?.message ?? error).slice(0, 300)}`)
-      return { status: 'error', reason: 'send-failed' }
+      this.warn(`could not auto-run the recommended next step: ${String(error?.message ?? error).slice(0, 300)}`)
+      this.stopAutoRun(sessionId)
+      return { status: 'error', reason: 'send-failed', autoRun: this.autoRunState(sessionId) }
     } finally {
       entry.sending = false
     }
@@ -341,7 +468,7 @@ class FollowupSuggestionsService {
     if (entry === undefined) {
       entry = {
         status: 'ready',
-        questions: [],
+        suggestions: { learn: [], nextSteps: [], recommended: '' },
         dismissed: true,
         answered: false,
         sending: false,
@@ -353,7 +480,8 @@ class FollowupSuggestionsService {
     } else {
       entry.dismissed = true
     }
-    return { status: 'dismissed' }
+    this.stopAutoRun(sessionId)
+    return { status: 'dismissed', autoRun: this.autoRunState(sessionId) }
   }
 }
 
@@ -371,7 +499,7 @@ export function apply(ctx, config = {}) {
   ctx.reflect.provide(NAMESPACE, service)
 }
 
-// Plain-JavaScript equivalent of decorating the three Remote methods. The
+// Plain-JavaScript equivalent of decorating the five Remote methods. The
 // Gateway's source mode reads these markers and the methods' identifier
 // parameter lists, so no build step or generated Remote bundle is required.
 Object.defineProperty(FollowupSuggestionsService.prototype, REMOTE_METHOD_DESCRIPTOR, {
@@ -382,6 +510,8 @@ Object.defineProperty(FollowupSuggestionsService.prototype, REMOTE_METHOD_DESCRI
       Object.freeze({ method: 'recommend', invocation: Object.freeze({ kind: 'direct' }) }),
       Object.freeze({ method: 'ask', invocation: Object.freeze({ kind: 'direct' }) }),
       Object.freeze({ method: 'dismiss', invocation: Object.freeze({ kind: 'direct' }) }),
+      Object.freeze({ method: 'setAutoRun', invocation: Object.freeze({ kind: 'direct' }) }),
+      Object.freeze({ method: 'autoAdvance', invocation: Object.freeze({ kind: 'direct' }) }),
     ]),
   }),
 })

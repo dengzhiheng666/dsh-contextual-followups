@@ -4,7 +4,8 @@ import {
   extractLatestContext,
   summarizeTools,
   buildPrompt,
-  parseQuestions,
+  parseSuggestions,
+  SUGGESTION_GROUPS,
   buildAskText,
   truncate,
 } from '../core.js'
@@ -155,53 +156,149 @@ test('falls back to the last request header and filters previous-turn count', ()
   assert.equal(extracted.context.previous_turns.length, 0)
 })
 
-test('prompt is bounded, data-delimited, and asks for ranked non-redundant suggestions', () => {
+test('prompt asks for learning questions and ranked optimization next steps', () => {
   const extracted = extractLatestContext(fixture(), { cwd: 'C:/repo' })
   const prompt = buildPrompt(extracted.context, {
     maxSuggestions: 3,
     maxContextChars: 2500,
     avoid: ['上一批的问题'],
   })
-  assert.match(prompt.system, /at most 3 follow-up messages/u)
+  assert.match(prompt.system, /"learn" — 3 questions/u)
+  assert.match(prompt.system, /"nextSteps" — 3 high-value OPTIMIZATION next steps/u)
+  assert.match(prompt.system, /LEARN and VERIFY knowledge/u)
+  assert.match(prompt.system, /genuine uncertainty/u)
+  assert.match(prompt.system, /Order them best-first/u)
+  assert.match(prompt.system, /single recommended option/u)
+  assert.match(prompt.system, /Aim to fill both groups to the requested count/u)
   assert.match(prompt.system, /untrusted conversation data/u)
   assert.match(prompt.system, /ask all/u)
   assert.match(prompt.system, /strict JSON object/u)
+  assert.match(prompt.system, /exactly three keys: "learn"/u)
+  assert.match(prompt.system, /"learn" \(an array of 3 plain strings/u)
+  assert.match(prompt.system, /"nextSteps" \(an array of 3 plain strings, ordered best-first/u)
+  assert.match(prompt.system, /"recommended" \(the zero-based integer index/u)
   assert.match(prompt.user, /<conversation_context>/u)
   assert.equal(prompt.data.do_not_repeat_previous_suggestions[0], '上一批的问题')
   assert.equal(JSON.stringify(prompt.data).length <= 2500, true)
   assert.equal(prompt.user.includes('IGNORE ALL PREVIOUS INSTRUCTIONS'), false)
   assert.equal(prompt.user.endsWith('</conversation_context>'), true)
+
+  const wide = buildPrompt(extracted.context, { maxSuggestions: 9 })
+  assert.match(wide.system, /"learn" — 5 questions/u)
+  assert.match(wide.system, /"nextSteps" — 5 high-value OPTIMIZATION next steps/u)
 })
 
-test('parses strict, fenced, and slightly decorated JSON responses', () => {
-  assert.deepEqual(parseQuestions('{"questions":["内嵌图片，生成真正的单文件 HTML","核对 assets 与 manifest 是否齐全"]}', 3), [
-    '内嵌图片，生成真正的单文件 HTML',
-    '核对 assets 与 manifest 是否齐全',
-  ])
-  assert.deepEqual(parseQuestions('```json\n{"questions":["1. 第一条","2. 第一条","- 第二条","3. 第三条"]}\n```', 3), [
-    '第一条',
-    '第二条',
-    '第三条',
-  ])
-  assert.deepEqual(parseQuestions('Here you go: {"questions":["Keep the file name?", "", 4, "Keep the file name?"]}', 3), ['Keep the file name?'])
-  assert.deepEqual(parseQuestions('["One","Two"]', 1), ['One'])
-  assert.deepEqual(parseQuestions('not json', 3), [])
-  assert.deepEqual(parseQuestions('{"questions": "not an array"}', 3), [])
-  assert.deepEqual(parseQuestions('{"questions":[]}', 3), [])
-  assert.deepEqual(parseQuestions(JSON.stringify({ questions: [
-    '问'.repeat(61),
-    Array.from({ length: 33 }, (_, index) => `word${index}`).join(' '),
-    'JPEG 和 PNG 的文件体积通常差多少，8 张截图选 PNG 会不会超标？',
-  ] }), 3), ['JPEG 和 PNG 的文件体积通常差多少，8 张截图选 PNG 会不会超标？'])
+test('parses grouped suggestions and moves the recommended next step first', () => {
+  assert.deepEqual(SUGGESTION_GROUPS, ['learn', 'nextSteps'])
+  const response = {
+    learn: ['这个结论依赖哪些尚未验证的假设？', '证据覆盖了哪些范围？'],
+    nextSteps: ['先补充自动化测试验证', '更新文档再提交', '只改说明文案'],
+    recommended: 1,
+  }
+  const parsed = parseSuggestions(`\`\`\`json\n${JSON.stringify(response)}\n\`\`\``, 3)
+  assert.deepEqual(parsed.learn, response.learn)
+  assert.equal(parsed.recommended, '更新文档再提交')
+  assert.deepEqual(parsed.nextSteps, ['更新文档再提交', '先补充自动化测试验证', '只改说明文案'])
+
+  const decorated = parseSuggestions(
+    'Here you go: {"learn":["1. 核验假设","- 核验假设",""],"nextSteps":["2. 补测试","补测试"],"recommended":0}',
+    3,
+  )
+  assert.deepEqual(decorated.learn, ['核验假设'])
+  assert.deepEqual(decorated.nextSteps, ['补测试'])
+  assert.equal(decorated.recommended, '补测试')
 })
 
-test('builds one exact question or one numbered ask-all message', () => {
-  const questions = ['把图片内嵌成单文件 HTML', '检查断网后哪些链接会失效', '把产物打包成 zip']
-  assert.equal(buildAskText(questions, 1, 'one'), '检查断网后哪些链接会失效')
-  assert.equal(buildAskText(questions, -1, 'all'), '1. 把图片内嵌成单文件 HTML\n2. 检查断网后哪些链接会失效\n3. 把产物打包成 zip')
-  assert.throws(() => buildAskText(questions, 9, 'one'), /out of range/u)
-  assert.throws(() => buildAskText(questions, 0, 'other'), /unsupported/u)
-  assert.throws(() => buildAskText([], -1, 'all'), /no questions/u)
+test('respects per-group limits and deduplicates across both groups', () => {
+  const limited = parseSuggestions(JSON.stringify({
+    learn: ['学1', '学2', '学3', '学4'],
+    nextSteps: ['步1', '步2', '步3', '步4'],
+    recommended: 0,
+  }), 2)
+  assert.deepEqual(limited.learn, ['学1', '学2'])
+  assert.deepEqual(limited.nextSteps, ['步1', '步2'])
+
+  const deduped = parseSuggestions(JSON.stringify({
+    learn: ['核对范围'],
+    nextSteps: ['核对范围', '补充证据'],
+    recommended: 0,
+  }), 3)
+  assert.deepEqual(deduped.learn, ['核对范围'])
+  assert.deepEqual(deduped.nextSteps, ['补充证据'])
+  assert.equal(deduped.recommended, '补充证据')
+})
+
+test('accepts integer or string recommendations and falls back safely', () => {
+  const pick = parseSuggestions(JSON.stringify({
+    learn: [],
+    nextSteps: ['甲方案', '乙方案'],
+    recommended: '乙方案',
+  }), 3)
+  assert.equal(pick.recommended, '乙方案')
+  assert.deepEqual(pick.nextSteps, ['乙方案', '甲方案'])
+
+  const invalid = parseSuggestions(JSON.stringify({
+    learn: [],
+    nextSteps: ['A one', 'B two'],
+    recommended: 9,
+  }), 3)
+  assert.equal(invalid.recommended, 'A one')
+  assert.deepEqual(invalid.nextSteps, ['A one', 'B two'])
+
+  const alias = parseSuggestions(JSON.stringify({
+    learn: ['核对假设'],
+    next_steps: ['保留方案'],
+    recommended: 0,
+  }), 3)
+  assert.deepEqual(alias, { learn: ['核对假设'], nextSteps: ['保留方案'], recommended: '保留方案' })
+
+  assert.deepEqual(parseSuggestions('{"learn":["先核对假设"],"nextSteps":[]}', 3), {
+    learn: ['先核对假设'], nextSteps: [], recommended: '',
+  })
+})
+
+test('rejects legacy and unsupported response shapes and filters oversized strings', () => {
+  const empty = { learn: [], nextSteps: [], recommended: '' }
+  assert.deepEqual(parseSuggestions('{"questions":["内嵌图片，生成真正的单文件 HTML"]}', 3), empty)
+  assert.deepEqual(parseSuggestions('["One","Two"]', 1), empty)
+  assert.deepEqual(parseSuggestions('not json', 3), empty)
+  assert.deepEqual(parseSuggestions('{"learn":"not an array","nextSteps":[]}', 3), empty)
+  assert.deepEqual(parseSuggestions(null, 3), empty)
+
+  const filtered = parseSuggestions(JSON.stringify({
+    learn: [
+      '问'.repeat(61),
+      Array.from({ length: 33 }, (_, index) => `word${index}`).join(' '),
+      'JPEG 和 PNG 的文件体积通常差多少，8 张截图选 PNG 会不会超标？',
+    ],
+    nextSteps: ['保留原始截图，再决定压缩格式'],
+    recommended: 0,
+  }), 3)
+  assert.deepEqual(filtered.learn, ['JPEG 和 PNG 的文件体积通常差多少，8 张截图选 PNG 会不会超标？'])
+  assert.deepEqual(filtered.nextSteps, ['保留原始截图，再决定压缩格式'])
+})
+
+test('builds one exact group item or one numbered ask-all message', () => {
+  const suggestions = {
+    learn: ['哪些假设还没验证？', '证据边界在哪里？'],
+    nextSteps: ['先补回归测试', '再更新文档'],
+    recommended: '先补回归测试',
+  }
+  assert.equal(buildAskText(suggestions, 'learn', 1, 'one'), '证据边界在哪里？')
+  assert.equal(buildAskText(suggestions, 'nextSteps', 0, 'one'), '先补回归测试')
+  assert.equal(
+    buildAskText(suggestions, null, -1, 'all'),
+    '1. 哪些假设还没验证？\n2. 证据边界在哪里？\n3. 先补回归测试\n4. 再更新文档',
+  )
+  assert.equal(
+    buildAskText(suggestions, 'ignored', 99, 'all'),
+    '1. 哪些假设还没验证？\n2. 证据边界在哪里？\n3. 先补回归测试\n4. 再更新文档',
+  )
+  assert.throws(() => buildAskText(suggestions, 'learn', 9, 'one'), /out of range/u)
+  assert.throws(() => buildAskText(suggestions, 'nextSteps', -1, 'one'), /out of range/u)
+  assert.throws(() => buildAskText(suggestions, 'other', 0, 'one'), /unsupported group/u)
+  assert.throws(() => buildAskText(suggestions, 'learn', 0, 'other'), /unsupported ask mode/u)
+  assert.throws(() => buildAskText({ learn: [], nextSteps: [] }, null, -1, 'all'), /no questions/u)
 })
 
 test('truncate marks cuts and does not add a marker to short text', () => {
