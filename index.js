@@ -8,13 +8,23 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { extractLatestContext, buildPrompt, parseSuggestions, buildAskText, SUGGESTION_GROUPS } from './core.js'
+import {
+  extractLatestContext,
+  buildPrompt,
+  parseSuggestions,
+  buildSelectionText,
+  mergeSuggestions,
+  SUGGESTION_GROUPS,
+} from './core.js'
 
 const REMOTE_METHOD_DESCRIPTOR = '@deepseek-ai/dsh-typert-protocol/remote-methods'
 const NAMESPACE = 'followupSuggestions'
 const CACHE_LIMIT = 32
 const AUTO_RUN_LIMIT = 3
 const AUTO_RUN_SESSION_LIMIT = 64
+const MORE_BATCH_SIZE = 3
+const MORE_GROUP_LIMIT = 9
+const AVOID_LIMIT = 24
 
 /** Required Host services; all three ship with DSH's Web and Desktop profiles. */
 export const inject = ['sessions', 'llm', 'sessionController']
@@ -31,6 +41,14 @@ function isSessionId(value) {
 
 function isSeq(value) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function isSelectionShape(value) {
+  if (value === null) return true
+  if (value === undefined || typeof value !== 'object' || Array.isArray(value)) return false
+  return SUGGESTION_GROUPS.every(group =>
+    value[group] === undefined
+    || (Array.isArray(value[group]) && value[group].every(Number.isInteger)))
 }
 
 function integerSetting(value, fallback, min, max) {
@@ -141,7 +159,7 @@ class FollowupSuggestionsService {
     while (this.entries.size > CACHE_LIMIT) {
       let removed = false
       for (const [key, entry] of this.entries) {
-        if (entry.status === 'generating') continue
+        if (entry.status === 'generating' || entry.expanding === true) continue
         this.entries.delete(key)
         removed = true
         break
@@ -159,6 +177,49 @@ class FollowupSuggestionsService {
     return undefined
   }
 
+  routeFor(extracted) {
+    if (extracted.provider !== undefined && extracted.model !== undefined) {
+      return { provider: extracted.provider, model: extracted.model }
+    }
+    return this.defaultRoute()
+  }
+
+  questionAvoidList(items) {
+    const seen = new Set()
+    const output = []
+    for (const item of items) {
+      if (typeof item !== 'string') continue
+      const normalized = item.trim().toLocaleLowerCase()
+      if (normalized.length === 0 || seen.has(normalized)) continue
+      seen.add(normalized)
+      output.push(item)
+    }
+    return output
+  }
+
+  rememberSeen(entry, items) {
+    entry.seenQuestions = this.questionAvoidList([
+      ...(entry.seenQuestions ?? []),
+      ...items,
+    ]).slice(-AVOID_LIMIT)
+  }
+
+  moreState(entry) {
+    const learnCount = entry?.suggestions?.learn?.length ?? 0
+    const nextCount = entry?.suggestions?.nextSteps?.length ?? 0
+    const used = Number.isInteger(entry?.moreRounds) ? entry.moreRounds : 0
+    const unavailable = entry?.status !== 'ready' || entry?.dismissed === true || entry?.answered === true
+    const canExpand = !unavailable && entry?.moreExhausted !== true
+      && (learnCount < MORE_GROUP_LIMIT || nextCount < MORE_GROUP_LIMIT)
+    return {
+      used,
+      batchSize: MORE_BATCH_SIZE,
+      groupLimit: MORE_GROUP_LIMIT,
+      canExpand,
+      exhausted: entry?.moreExhausted === true,
+    }
+  }
+
   responseOf(sessionId, entry, throughSeq) {
     const autoRun = this.autoRunState(sessionId)
     if (entry.dismissed) return { status: 'dismissed', throughSeq, autoRun }
@@ -171,6 +232,7 @@ class FollowupSuggestionsService {
         nextSteps: [...entry.suggestions.nextSteps],
         recommended: entry.suggestions.recommended,
         generatedAt: entry.generatedAt,
+        more: this.moreState(entry),
         autoRun,
       }
     }
@@ -213,26 +275,17 @@ class FollowupSuggestionsService {
     }
     if (existing !== undefined && !forceFlag) return this.responseOf(sessionId, existing, throughSeq)
 
-    const route = extracted.provider !== undefined && extracted.model !== undefined
-      ? { provider: extracted.provider, model: extracted.model }
-      : this.defaultRoute()
+    const route = this.routeFor(extracted)
     if (route === undefined) return { status: 'unavailable', reason: 'no-model', autoRun: this.autoRunState(sessionId) }
 
     const previous = existing?.status === 'ready' ? existing : undefined
-    const avoid = []
-    const seenKeys = new Set()
     const previousQuestions = previous === undefined
       ? []
       : [...previous.suggestions.learn, ...previous.suggestions.nextSteps]
-    for (const question of previous === undefined
+    const avoid = this.questionAvoidList(previous === undefined
       ? []
-      : [...(previous.seenQuestions ?? []), ...previousQuestions]) {
-      const normalized = question.trim().toLocaleLowerCase()
-      if (normalized.length === 0 || seenKeys.has(normalized)) continue
-      seenKeys.add(normalized)
-      avoid.push(question)
-    }
-    const recentAvoid = avoid.slice(-18)
+      : [...(previous.seenQuestions ?? []), ...previousQuestions])
+    const recentAvoid = avoid.slice(-AVOID_LIMIT)
     const entry = {
       status: 'generating',
       suggestions: { learn: [], nextSteps: [], recommended: '' },
@@ -240,6 +293,9 @@ class FollowupSuggestionsService {
       dismissed: false,
       answered: false,
       sending: false,
+      expanding: false,
+      moreRounds: 0,
+      moreExhausted: false,
       createdAt: Date.now(),
     }
     this.entries.delete(key)
@@ -248,6 +304,7 @@ class FollowupSuggestionsService {
     entry.promise = this.generate(extracted, route, recentAvoid).then(
       (suggestions) => {
         entry.suggestions = suggestions
+        this.rememberSeen(entry, [...suggestions.learn, ...suggestions.nextSteps])
         entry.status = 'ready'
         entry.generatedAt = Date.now()
         return entry
@@ -273,7 +330,7 @@ class FollowupSuggestionsService {
     }
   }
 
-  async generate(extracted, route, avoid) {
+  async generate(extracted, route, avoid, maxSuggestions = this.settings.maxSuggestions) {
     const timeoutController = new AbortController()
     let timedOut = false
     const timer = setTimeout(() => {
@@ -284,7 +341,7 @@ class FollowupSuggestionsService {
     const signal = AbortSignal.any([this.disposalController.signal, timeoutController.signal])
     try {
       const prompt = buildPrompt(extracted.context, {
-        maxSuggestions: this.settings.maxSuggestions,
+        maxSuggestions,
         maxContextChars: this.settings.maxContextChars,
         avoid,
       })
@@ -314,7 +371,7 @@ class FollowupSuggestionsService {
       if (finish?.kind === 'error' || finish?.kind === 'aborted') {
         throw codedError('FOLLOWUP_PROVIDER', finish.failure?.message ?? `follow-up generation ended with ${finish.kind}`)
       }
-      const suggestions = parseSuggestions(text.text(), this.settings.maxSuggestions)
+      const suggestions = parseSuggestions(text.text(), maxSuggestions)
       const suggestionCount = suggestions.learn.length + suggestions.nextSteps.length
       if (suggestionCount === 0) {
         if (finish?.kind === 'max-tokens') {
@@ -333,12 +390,11 @@ class FollowupSuggestionsService {
   }
 
   /**
-   * Admit one cached suggestion, or every suggestion in order, as an ordinary
-   * user turn. `index` is ignored in all mode. A manual send stops auto-run.
+   * Admit checked suggestions, or every loaded suggestion, as one ordinary
+   * user message. A null selection means all. Manual sends stop auto-run.
    */
-  async ask(sessionId, throughSeq, group, index, mode) {
-    if (!isSessionId(sessionId) || !isSeq(throughSeq) || (mode !== 'one' && mode !== 'all')
-      || (mode === 'one' && (!SUGGESTION_GROUPS.includes(group) || !Number.isInteger(index)))) {
+  async ask(sessionId, throughSeq, selection, labels) {
+    if (!isSessionId(sessionId) || !isSeq(throughSeq) || !isSelectionShape(selection)) {
       return { status: 'error', reason: 'invalid-request' }
     }
     if (!this.settings.enabled) return { status: 'stale', autoRun: this.autoRunState(sessionId) }
@@ -357,10 +413,10 @@ class FollowupSuggestionsService {
     }
     if (entry.dismissed) return { status: 'stale', autoRun: this.autoRunState(sessionId) }
     if (entry.answered) return { status: 'answered', autoRun: this.autoRunState(sessionId) }
-    if (entry.sending) return { status: 'pending', autoRun: this.autoRunState(sessionId) }
+    if (entry.sending || entry.expanding) return { status: 'pending', autoRun: this.autoRunState(sessionId) }
     let text
     try {
-      text = buildAskText(entry.suggestions, group, index, mode)
+      text = buildSelectionText(entry.suggestions, selection, labels)
     } catch {
       return { status: 'error', reason: 'invalid-request', autoRun: this.autoRunState(sessionId) }
     }
@@ -376,6 +432,94 @@ class FollowupSuggestionsService {
       return { status: 'error', reason: 'send-failed', autoRun: this.autoRunState(sessionId) }
     } finally {
       entry.sending = false
+    }
+  }
+
+  /**
+   * Generate and append another batch (up to three per group) for the same
+   * closing answer. Existing suggestions and selection indexes stay stable, and
+   * each group stops at nine entries. Expanding is a manual interaction, so it
+   * turns automatic execution off.
+   */
+  async expand(sessionId, throughSeq) {
+    if (!isSessionId(sessionId) || !isSeq(throughSeq)) {
+      return { status: 'error', reason: 'invalid-request' }
+    }
+    if (!this.settings.enabled) return { status: 'unavailable', reason: 'disabled', autoRun: this.autoRunState(sessionId) }
+    const session = this.ctx.sessions.get(sessionId)
+    if (session === undefined) return { status: 'stale', autoRun: this.autoRunState(sessionId) }
+    const extracted = extractLatestContext(session.snapshotEvents(), {
+      previousTurns: this.settings.previousTurns,
+      cwd: session.header?.cwd,
+    })
+    if (extracted.status !== 'ready' || extracted.throughSeq !== throughSeq) {
+      return { status: 'stale', autoRun: this.autoRunState(sessionId) }
+    }
+    const key = this.key(sessionId, throughSeq)
+    const entry = this.entries.get(key)
+    const count = entry?.suggestions === undefined
+      ? 0
+      : entry.suggestions.learn.length + entry.suggestions.nextSteps.length
+    if (entry === undefined || entry.status !== 'ready' || count === 0) {
+      return { status: 'stale', autoRun: this.autoRunState(sessionId) }
+    }
+    if (entry.dismissed) return { status: 'stale', autoRun: this.autoRunState(sessionId) }
+    if (entry.answered) return { status: 'answered', autoRun: this.autoRunState(sessionId) }
+    if (entry.sending || entry.expanding) {
+      return { status: 'pending', autoRun: this.autoRunState(sessionId), more: this.moreState(entry) }
+    }
+    const more = this.moreState(entry)
+    if (!more.canExpand) {
+      return { status: 'exhausted', throughSeq, autoRun: this.autoRunState(sessionId), more }
+    }
+
+    this.stopAutoRun(sessionId)
+    const route = this.routeFor(extracted)
+    if (route === undefined) {
+      return { status: 'error', reason: 'no-model', autoRun: this.autoRunState(sessionId), more }
+    }
+    const avoid = this.questionAvoidList([
+      ...(entry.seenQuestions ?? []),
+      ...entry.suggestions.learn,
+      ...entry.suggestions.nextSteps,
+    ]).slice(-AVOID_LIMIT)
+    entry.expanding = true
+    try {
+      const batch = await this.generate(extracted, route, avoid, MORE_BATCH_SIZE)
+      if (this.entries.get(key) !== entry) {
+        return { status: 'stale', autoRun: this.autoRunState(sessionId) }
+      }
+      if (entry.dismissed) return { status: 'stale', autoRun: this.autoRunState(sessionId) }
+      if (entry.answered) return { status: 'answered', autoRun: this.autoRunState(sessionId) }
+      const merged = mergeSuggestions(entry.suggestions, batch, { groupLimit: MORE_GROUP_LIMIT })
+      entry.suggestions = {
+        learn: merged.learn,
+        nextSteps: merged.nextSteps,
+        recommended: merged.recommended,
+      }
+      entry.moreRounds = (Number.isInteger(entry.moreRounds) ? entry.moreRounds : 0) + 1
+      if (merged.added.learn + merged.added.nextSteps === 0) entry.moreExhausted = true
+      this.rememberSeen(entry, [...merged.learn, ...merged.nextSteps])
+      return {
+        status: 'ok',
+        throughSeq,
+        learn: [...merged.learn],
+        nextSteps: [...merged.nextSteps],
+        recommended: merged.recommended,
+        added: merged.added,
+        autoRun: this.autoRunState(sessionId),
+        more: this.moreState(entry),
+      }
+    } catch (error) {
+      this.warn(`could not expand suggestions: ${String(error?.message ?? error).slice(0, 300)}`)
+      return {
+        status: 'error',
+        reason: failureReason(error),
+        autoRun: this.autoRunState(sessionId),
+        more: this.moreState(entry),
+      }
+    } finally {
+      entry.expanding = false
     }
   }
 
@@ -432,15 +576,13 @@ class FollowupSuggestionsService {
       return { status: 'stale', autoRun: this.autoRunState(sessionId) }
     }
     if (entry.answered) return { status: 'answered', autoRun: this.autoRunState(sessionId) }
-    if (entry.sending) return { status: 'pending', autoRun: this.autoRunState(sessionId) }
+    if (entry.sending || entry.expanding) return { status: 'pending', autoRun: this.autoRunState(sessionId) }
     if (!Array.isArray(entry.suggestions.nextSteps) || entry.suggestions.nextSteps.length === 0) {
       this.stopAutoRun(sessionId)
       return { status: 'error', reason: 'no-next-step', autoRun: this.autoRunState(sessionId) }
     }
-    let text
-    try {
-      text = buildAskText(entry.suggestions, 'nextSteps', 0, 'one')
-    } catch {
+    const text = entry.suggestions.nextSteps[0]
+    if (typeof text !== 'string' || text.length === 0) {
       this.stopAutoRun(sessionId)
       return { status: 'error', reason: 'invalid-request', autoRun: this.autoRunState(sessionId) }
     }
@@ -472,6 +614,9 @@ class FollowupSuggestionsService {
         dismissed: true,
         answered: false,
         sending: false,
+        expanding: false,
+        moreRounds: 0,
+        moreExhausted: false,
         createdAt: Date.now(),
         generatedAt: Date.now(),
       }
@@ -499,7 +644,7 @@ export function apply(ctx, config = {}) {
   ctx.reflect.provide(NAMESPACE, service)
 }
 
-// Plain-JavaScript equivalent of decorating the five Remote methods. The
+// Plain-JavaScript equivalent of decorating the six Remote methods. The
 // Gateway's source mode reads these markers and the methods' identifier
 // parameter lists, so no build step or generated Remote bundle is required.
 Object.defineProperty(FollowupSuggestionsService.prototype, REMOTE_METHOD_DESCRIPTOR, {
@@ -509,6 +654,7 @@ Object.defineProperty(FollowupSuggestionsService.prototype, REMOTE_METHOD_DESCRI
     methods: Object.freeze([
       Object.freeze({ method: 'recommend', invocation: Object.freeze({ kind: 'direct' }) }),
       Object.freeze({ method: 'ask', invocation: Object.freeze({ kind: 'direct' }) }),
+      Object.freeze({ method: 'expand', invocation: Object.freeze({ kind: 'direct' }) }),
       Object.freeze({ method: 'dismiss', invocation: Object.freeze({ kind: 'direct' }) }),
       Object.freeze({ method: 'setAutoRun', invocation: Object.freeze({ kind: 'direct' }) }),
       Object.freeze({ method: 'autoAdvance', invocation: Object.freeze({ kind: 'direct' }) }),

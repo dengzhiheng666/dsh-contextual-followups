@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Contextual follow-ups",
-    "description": "Adds grouped contextual follow-ups below each completed answer: learning questions and best next steps, with the recommended option first and optional auto-run for up to three steps.",
+    "description": "Adds grouped contextual follow-ups below each completed answer: check multiple learning questions and best next steps, expand more on demand, send them together in two sections, and optionally auto-run the recommended step up to three times.",
     "detail": "docs/DETAIL.md"
   }
 }

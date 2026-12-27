@@ -4,6 +4,45 @@ All notable changes to dsh-contextual-followups are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 uses [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-27
+
+### Added
+
+- Turn every suggestion into a real checkbox. Clicking toggles selection
+  instead of sending immediately.
+- Add **Send selected**, which sends only checked items and shows the selected
+  count. It is disabled until at least one item is checked.
+- Keep **Ask all** as a one-click action for every suggestion currently loaded
+  on the card, including items appended by Show more.
+- Add **Show more** at the bottom of the card. Each click makes one auxiliary
+  model call for up to three more items per group, appends and globally
+  de-duplicates them, preserves order and checks, keeps the single Recommended
+  marker at the front, and stops at nine suggestions per group or when a round
+  adds nothing new. Failed rounds keep the current list and can be retried.
+- Format selected and all-loaded messages as one user message with two labeled
+  sections — learning questions first, then next steps to execute — each numbered
+  independently. Section titles follow the eight UI locales.
+- Add Host `expand` Remote support and a selection-based `ask` payload. The
+  Remote descriptor now exposes `recommend`, `ask`, `expand`, `dismiss`,
+  `setAutoRun` and `autoAdvance`.
+- Add tests for sectioned messages, selection validation, append merging,
+  deduplication, the nine-per-group cap, no-growth exhaustion, failed-batch
+  retry, and automatic stop on expansion.
+
+### Changed
+
+- Checking an item or clicking **Show more** immediately turns auto-run off,
+  preserving checks and the remaining automatic budget. It can be enabled again
+  manually; doing so starts a fresh three-send budget.
+- Manual sends, including **Send selected** and **Ask all**, stop automation.
+- `maxSuggestions` now governs only the initial or regenerated batch per group.
+  Show more uses a fixed batch of three per group with a hard cap of nine.
+- Regenerate or Retry clears checks and expanded suggestions before starting a
+  fresh batch.
+- Updated README, Chinese README, deep-dive notes, storefront copy, screenshots
+  and heroes for the multi-select, Show more and sectioned-send workflow.
+- Test suite is now 23 tests.
+
 ## [1.2.0] - 2026-12-27
 
 ### Added

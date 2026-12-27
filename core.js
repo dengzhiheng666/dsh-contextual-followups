@@ -431,22 +431,112 @@ export function parseSuggestions(raw, maxSuggestions = 3) {
   return { learn, nextSteps, recommended }
 }
 
-/** Turn one grouped suggestion, or every suggestion, into the user message to send. */
-export function buildAskText(suggestions, group, index, mode) {
-  const learn = Array.isArray(suggestions?.learn) ? suggestions.learn : []
-  const nextSteps = Array.isArray(suggestions?.nextSteps) ? suggestions.nextSteps : []
-  if (mode === 'all') {
-    const all = [...learn, ...nextSteps]
-    if (all.length === 0) throw new Error('follow-ups: no questions are available')
-    return all.map((question, position) => `${position + 1}. ${question}`).join('\n')
-  }
-  if (mode === 'one') {
-    if (!SUGGESTION_GROUPS.includes(group)) throw new Error('follow-ups: unsupported group')
-    const list = group === 'learn' ? learn : nextSteps
-    if (!Number.isInteger(index) || index < 0 || index >= list.length) {
+const DEFAULT_SECTION_LABELS = Object.freeze({
+  learn: 'Learning questions',
+  nextSteps: 'Next steps to execute',
+})
+
+function sectionLabel(value, fallback) {
+  if (typeof value !== 'string') return fallback
+  const label = value.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim()
+  return label.length >= 1 && label.length <= 80 ? label : fallback
+}
+
+function selectedIndexes(value, length) {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) throw new Error('follow-ups: invalid selection')
+  const indexes = new Set()
+  for (const index of value) {
+    if (!Number.isInteger(index) || index < 0 || index >= length) {
       throw new Error('follow-ups: question index is out of range')
     }
-    return list[index]
+    indexes.add(index)
   }
-  throw new Error('follow-ups: unsupported ask mode')
+  return [...indexes].sort((left, right) => left - right)
+}
+
+/**
+ * Build one user message from the checked suggestions. A null selection means
+ * every loaded suggestion. The two groups always get separate, numbered
+ * sections so learning questions and executable next steps cannot be confused.
+ */
+export function buildSelectionText(suggestions, selection, labels = {}) {
+  const learn = Array.isArray(suggestions?.learn) ? suggestions.learn : []
+  const nextSteps = Array.isArray(suggestions?.nextSteps) ? suggestions.nextSteps : []
+  let learnIndexes
+  let nextIndexes
+  if (selection === null) {
+    learnIndexes = learn.map((_, index) => index)
+    nextIndexes = nextSteps.map((_, index) => index)
+  } else if (selection !== null && typeof selection === 'object' && !Array.isArray(selection)) {
+    learnIndexes = selectedIndexes(selection.learn, learn.length)
+    nextIndexes = selectedIndexes(selection.nextSteps, nextSteps.length)
+  } else {
+    throw new Error('follow-ups: invalid selection')
+  }
+  if (learnIndexes.length === 0 && nextIndexes.length === 0) {
+    throw new Error('follow-ups: no questions are available')
+  }
+  const sections = []
+  if (learnIndexes.length > 0) {
+    const title = sectionLabel(labels?.learn, DEFAULT_SECTION_LABELS.learn)
+    sections.push([
+      `[${title}]`,
+      ...learnIndexes.map((index, position) => `${position + 1}. ${learn[index]}`),
+    ].join('\n'))
+  }
+  if (nextIndexes.length > 0) {
+    const title = sectionLabel(labels?.nextSteps, DEFAULT_SECTION_LABELS.nextSteps)
+    sections.push([
+      `[${title}]`,
+      ...nextIndexes.map((index, position) => `${position + 1}. ${nextSteps[index]}`),
+    ].join('\n'))
+  }
+  return sections.join('\n\n')
+}
+
+/**
+ * Append a freshly generated batch after the suggestions already shown for an
+ * answer. Existing order, checked indexes, and the first recommended next step
+ * stay intact; duplicates across both groups are dropped and each group is
+ * capped independently.
+ */
+export function mergeSuggestions(current, incoming, options = {}) {
+  const groupLimit = Number.isInteger(options.groupLimit)
+    ? Math.max(1, Math.min(20, options.groupLimit))
+    : 9
+  const currentLearn = Array.isArray(current?.learn) ? current.learn.filter(item => typeof item === 'string') : []
+  const currentNext = Array.isArray(current?.nextSteps)
+    ? current.nextSteps.filter(item => typeof item === 'string')
+    : []
+  const seen = new Set()
+  for (const item of [...currentLearn, ...currentNext]) {
+    const key = questionKey(item)
+    if (key.length > 0) seen.add(key)
+  }
+  const append = (existing, items) => {
+    const output = [...existing]
+    if (output.length >= groupLimit) return output
+    for (const item of Array.isArray(items) ? items : []) {
+      if (output.length >= groupLimit) break
+      const value = normalizeQuestion(item)
+      if (value.length === 0) continue
+      const key = questionKey(value)
+      if (key.length === 0 || seen.has(key)) continue
+      seen.add(key)
+      output.push(value)
+    }
+    return output
+  }
+  const learn = append(currentLearn, incoming?.learn)
+  const nextSteps = append(currentNext, incoming?.nextSteps)
+  return {
+    learn,
+    nextSteps,
+    recommended: nextSteps[0] ?? '',
+    added: {
+      learn: learn.length - currentLearn.length,
+      nextSteps: nextSteps.length - currentNext.length,
+    },
+  }
 }

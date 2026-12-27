@@ -1,8 +1,8 @@
 {
   "name": "dsh-contextual-followups",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "type": "module",
-  "description": "Adds grouped context-aware follow-ups to DSH: learning questions and best next steps, with a recommended first action and optional auto-run for up to three next steps.",
+  "description": "Adds grouped context-aware follow-ups to DSH: check multiple learning questions and best next steps, expand more on demand, send them together in separate sections, and optionally auto-run the recommended step up to three times.",
   "license": "MIT",
   "repository": {
     "type": "git",

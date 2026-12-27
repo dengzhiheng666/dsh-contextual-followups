@@ -6,7 +6,8 @@ import {
   buildPrompt,
   parseSuggestions,
   SUGGESTION_GROUPS,
-  buildAskText,
+  buildSelectionText,
+  mergeSuggestions,
   truncate,
 } from '../core.js'
 
@@ -278,28 +279,108 @@ test('rejects legacy and unsupported response shapes and filters oversized strin
   assert.deepEqual(filtered.nextSteps, ['保留原始截图，再决定压缩格式'])
 })
 
-test('builds one exact group item or one numbered ask-all message', () => {
+test('builds a sectioned message for checked suggestions or all loaded suggestions', () => {
   const suggestions = {
     learn: ['哪些假设还没验证？', '证据边界在哪里？'],
     nextSteps: ['先补回归测试', '再更新文档'],
     recommended: '先补回归测试',
   }
-  assert.equal(buildAskText(suggestions, 'learn', 1, 'one'), '证据边界在哪里？')
-  assert.equal(buildAskText(suggestions, 'nextSteps', 0, 'one'), '先补回归测试')
+  const labels = { learn: 'Learning questions', nextSteps: 'Next steps to execute' }
   assert.equal(
-    buildAskText(suggestions, null, -1, 'all'),
-    '1. 哪些假设还没验证？\n2. 证据边界在哪里？\n3. 先补回归测试\n4. 再更新文档',
+    buildSelectionText(suggestions, { learn: [1], nextSteps: [1] }, labels),
+    '[Learning questions]\n1. 证据边界在哪里？\n\n[Next steps to execute]\n1. 再更新文档',
   )
   assert.equal(
-    buildAskText(suggestions, 'ignored', 99, 'all'),
-    '1. 哪些假设还没验证？\n2. 证据边界在哪里？\n3. 先补回归测试\n4. 再更新文档',
+    buildSelectionText(suggestions, null, labels),
+    '[Learning questions]\n1. 哪些假设还没验证？\n2. 证据边界在哪里？\n\n[Next steps to execute]\n1. 先补回归测试\n2. 再更新文档',
   )
-  assert.throws(() => buildAskText(suggestions, 'learn', 9, 'one'), /out of range/u)
-  assert.throws(() => buildAskText(suggestions, 'nextSteps', -1, 'one'), /out of range/u)
-  assert.throws(() => buildAskText(suggestions, 'other', 0, 'one'), /unsupported group/u)
-  assert.throws(() => buildAskText(suggestions, 'learn', 0, 'other'), /unsupported ask mode/u)
-  assert.throws(() => buildAskText({ learn: [], nextSteps: [] }, null, -1, 'all'), /no questions/u)
+  assert.equal(
+    buildSelectionText(suggestions, { learn: [1, 0, 1] }, labels),
+    '[Learning questions]\n1. 哪些假设还没验证？\n2. 证据边界在哪里？',
+  )
+  assert.equal(
+    buildSelectionText(suggestions, { learn: [], nextSteps: [0] }, labels),
+    '[Next steps to execute]\n1. 先补回归测试',
+  )
+  assert.equal(
+    buildSelectionText(suggestions, { learn: [0] }, { learn: '' }),
+    '[Learning questions]\n1. 哪些假设还没验证？',
+  )
+  assert.equal(
+    buildSelectionText(suggestions, { learn: [0] }, { learn: 'Bad\nLabel' }),
+    '[Bad Label]\n1. 哪些假设还没验证？',
+  )
+  assert.throws(() => buildSelectionText(suggestions, { learn: [9] }, labels), /out of range/u)
+  assert.throws(() => buildSelectionText(suggestions, { learn: 'not an array' }, labels), /invalid selection/u)
+  assert.throws(() => buildSelectionText(suggestions, [], labels), /invalid selection/u)
+  assert.throws(() => buildSelectionText(suggestions, { learn: [], nextSteps: [] }, labels), /no questions/u)
+  assert.throws(() => buildSelectionText({ learn: [], nextSteps: [] }, null, labels), /no questions/u)
+  assert.throws(() => buildSelectionText(suggestions, undefined, labels), /invalid selection/u)
 })
+
+test('appends generated suggestions while preserving order and global deduplication', () => {
+  const current = {
+    learn: ['L1', 'L2', 'L3'],
+    nextSteps: ['N1', 'N2', 'N3'],
+    recommended: 'N1',
+  }
+  const incoming = {
+    learn: ['L1', 'L4', '核对范围'],
+    nextSteps: ['N2', 'N4', '核对范围'],
+    recommended: 'N2',
+  }
+  const merged = mergeSuggestions(current, incoming, { groupLimit: 9 })
+  assert.deepEqual(merged.learn, ['L1', 'L2', 'L3', 'L4', '核对范围'])
+  assert.deepEqual(merged.nextSteps, ['N1', 'N2', 'N3', 'N4'])
+  assert.equal(merged.recommended, 'N1')
+  assert.deepEqual(merged.added, { learn: 2, nextSteps: 1 })
+
+  const duplicateOnly = mergeSuggestions(current, {
+    learn: ['L1', 'L2', 'L3'],
+    nextSteps: ['N1', 'N2', 'N3'],
+    recommended: 'N1',
+  })
+  assert.deepEqual(duplicateOnly.added, { learn: 0, nextSteps: 0 })
+  assert.deepEqual(duplicateOnly.learn, current.learn)
+  assert.deepEqual(duplicateOnly.nextSteps, current.nextSteps)
+})
+
+test('caps each appended group and promotes a new recommended step only when needed', () => {
+  const full = {
+    learn: ['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7', 'A8'],
+    nextSteps: ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8'],
+    recommended: 'B1',
+  }
+  const capped = mergeSuggestions(full, {
+    learn: ['A9', 'A10', 'A11'],
+    nextSteps: ['B9', 'B10', 'B11'],
+    recommended: 'B10',
+  }, { groupLimit: 9 })
+  assert.equal(capped.learn.length, 9)
+  assert.equal(capped.nextSteps.length, 9)
+  assert.deepEqual(capped.added, { learn: 1, nextSteps: 1 })
+  assert.equal(capped.learn.at(-1), 'A9')
+  assert.equal(capped.nextSteps.at(-1), 'B9')
+  assert.equal(capped.recommended, 'B1')
+
+  const filled = mergeSuggestions(
+    { learn: ['L1'], nextSteps: [], recommended: '' },
+    { learn: ['L2'], nextSteps: ['N2', 'N1'], recommended: 'N2' },
+    { groupLimit: 9 },
+  )
+  assert.deepEqual(filled.learn, ['L1', 'L2'])
+  assert.deepEqual(filled.nextSteps, ['N2', 'N1'])
+  assert.equal(filled.recommended, 'N2')
+  assert.deepEqual(filled.added, { learn: 1, nextSteps: 2 })
+  assert.deepEqual(
+    mergeSuggestions(currentNoNext(), { learn: [], nextSteps: [] }, { groupLimit: 9 }).nextSteps,
+    [],
+  )
+})
+
+function currentNoNext() {
+  return { learn: ['L1'], nextSteps: [], recommended: '' }
+}
 
 test('truncate marks cuts and does not add a marker to short text', () => {
   assert.equal(truncate('  abc  ', 10), 'abc')
