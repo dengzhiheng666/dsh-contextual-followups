@@ -11,7 +11,7 @@
 <a href="https://www.npmjs.com/package/dsh-contextual-followups"><img src="https://img.shields.io/npm/v/dsh-contextual-followups?color=426FE0&amp;logo=npm&amp;logoColor=white" alt="npm 版本"></a>
 <a href="#quality"><img src="https://img.shields.io/badge/tests-8%20passing-16A34A" alt="8 项测试通过"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563EB" alt="MIT 许可证"></a>
-<a href="#quick-start"><img src="https://img.shields.io/badge/DeepSeek%20Harness-0.3.x-0F766E" alt="DSH 0.3.x"></a>
+<a href="#quick-start"><img src="https://img.shields.io/badge/DeepSeek%20Harness-0.4.x-0F766E" alt="DSH 0.4.x"></a>
 <a href="https://github.com/dengzhiheng666/dsh-contextual-followups/stargazers"><img src="https://img.shields.io/github/stars/dengzhiheng666/dsh-contextual-followups?style=flat&amp;color=0F766E" alt="GitHub stars"></a>
 
 <p>
@@ -56,7 +56,7 @@
 <p align="center">
   <a href="docs/assets/readme/demo.zh.mp4"><b>▶ 观看 MP4 演示（约 30 秒，1440×810）</b></a> ·
   <a href="docs/assets/readme/demo.en.mp4">English video</a><br/>
-  <sub>在 DSH 0.3.0-rc.5 中真实录制的界面。示例请 DSH 写一份简短的插件发布清单；画面里的一切都是插件在普通对话里的实际表现。</sub>
+  <sub>DeepSeek Harness 真实界面截图。示例请 DSH 写一份简短的插件发布清单；画面里的一切都是插件在普通对话里的实际表现。</sub>
 </p>
 
 ### 30 秒上手
@@ -70,7 +70,7 @@
 <a id="quick-start"></a>
 ## 快速开始
 
-**环境要求：** DeepSeek Harness `^0.3.0-rc.4`。已在 Windows Desktop / Web 的 DSH **0.3.0-rc.5** 上验证。
+**环境要求：** DeepSeek Harness `^0.4.0-rc.1`。已在 Windows 版本的 DSH **0.4.0-rc.1** 上验证。
 
 在 DSH 的插件管理器中安装，或使用 CLI：
 

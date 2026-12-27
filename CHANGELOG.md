@@ -4,6 +4,22 @@ All notable changes to dsh-contextual-followups are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 uses [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-27
+
+### Changed
+
+- Added DeepSeek Harness 0.4 support. `engines.dsh` is now `^0.4.0-rc.1`
+  (previously `^0.3.0-rc.4`).
+- Verified the Host service, the turn-tail card, model-selected follow-ups and
+  sending a chosen question through the session prompt queue on DSH 0.4.0-rc.1.
+- Updated README compatibility badges, requirements and flow diagram labels for
+  DSH 0.4; removed version-specific claims from demo capture captions.
+
+### Notes
+
+- Reviewed the installed DSH 0.4 upgrade guides. The Host and browser surfaces
+  this plugin uses remain compatible; no runtime source changes were required.
+
 ## [1.0.1] - 2026-12-26
 
 ### Changed
