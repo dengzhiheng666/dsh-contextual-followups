@@ -1,6 +1,6 @@
 {
   "name": "dsh-contextual-followups",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "description": "Adds context-aware follow-up suggestions to DSH: pick up to three questions from the latest completed turn and send one or all with a click.",
   "license": "MIT",
@@ -40,7 +40,11 @@
     "locale/*.json",
     "docs",
     "icon.svg",
+    "assets/icon-180.png",
+    "CHANGELOG.md",
     "README.md",
+    "README.zh-CN.md",
+    "screenshots.json",
     "LICENSE"
   ],
   "dsh": {
